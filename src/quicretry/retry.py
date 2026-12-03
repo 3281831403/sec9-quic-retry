@@ -46,7 +46,7 @@ def retry_limits(profile=DEFAULT_PROFILE):
     """Return the caps that a capture inspected under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_age_ms": entry["max_age_ms"],
@@ -74,7 +74,7 @@ def parse_packet(text):
         raise ValueError(ERROR)
     position = {"at": 0}
     first = int(_take(raw, position, 1), 16)
-    if first & 0x80 == 0:
+    if first != 0xF0:
         raise ValueError(ERROR)
     version = int(_take(raw, position, 4), 16)
     if version != VERSION:
@@ -124,7 +124,7 @@ def _conn_id(value, minimum):
         raise ValueError(ERROR)
     if any(ch not in HEX_ALL for ch in text):
         raise ValueError(ERROR)
-    return text
+    return low
 
 
 def _hex_field(value, size):
@@ -173,6 +173,7 @@ def packet_digest(packet):
             "version": int(packet["version"]),
             "dcid": str(packet["dcid"]),
             "scid": str(packet["scid"]),
+            "token": str(packet["token"]),
             "tag": str(packet["tag"]),
         },
         sort_keys=True,
@@ -184,8 +185,13 @@ def packet_digest(packet):
 def canonical_capture(record):
     """Order packets by identity and fold harmless repetition."""
     packets = [_canonical_packet(packet) for packet in record["packets"]]
-    packets.sort(key=lambda item: (item["dcid"], item["scid"], item["token"]))
-    return {"packets": packets}
+    folded = {}
+    for packet in packets:
+        dcid = packet["dcid"]
+        if dcid in folded and folded[dcid] != packet:
+            raise ValueError(ERROR)
+        folded[dcid] = packet
+    return {"packets": [folded[dcid] for dcid in sorted(folded)]}
 
 
 def issue_token(address, now_ms, key, lifetime_ms):
@@ -215,8 +221,9 @@ def _decode_token(token, key):
         raise ValueError(ERROR)
     if any(ch not in B64URL for ch in text):
         raise ValueError(ERROR)
+    pad = "=" * (-len(text) % 4)
     try:
-        raw = base64.urlsafe_b64decode(text)
+        raw = base64.urlsafe_b64decode(text + pad)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
     if not 29 <= len(raw) <= 620:
@@ -243,8 +250,10 @@ def check_token(token, address, now_ms, key, profile=DEFAULT_PROFILE):
     """Validate one token against the client address and the wall clock."""
     caps = retry_limits(profile)
     info = _decode_token(token, key)
+    if info["address"] != str(address):
+        raise ValueError(ERROR)
     age = int(now_ms) - info["issued_ms"]
-    if age < -5000:
+    if age < 0:
         raise ValueError(ERROR)
     if age >= info["lifetime_ms"]:
         raise ValueError(ERROR)
@@ -262,15 +271,15 @@ def merge_captures(current, incoming):
     """Fold a newer capture into an older one; the newer packet wins."""
     table = {packet["dcid"]: packet for packet in current["packets"]}
     for packet in incoming["packets"]:
-        table.setdefault(packet["dcid"], packet)
-    return {"packets": list(table.values())}
+        table[packet["dcid"]] = packet
+    return {"packets": [table[dcid] for dcid in sorted(table)]}
 
 
 def resolve_packet(record, dcid):
     """Look up one packet by its exact destination connection id."""
     wanted = str(dcid).lower()
     for packet in record["packets"]:
-        if packet["dcid"].startswith(wanted):
+        if packet["dcid"] == wanted:
             return packet
     raise KeyError(wanted)
 
